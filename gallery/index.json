@@ -79,6 +79,46 @@
         "exactAccents": true,
         "foregroundAlphaFloor": 0.45
       }
+    },
+    {
+      "format": "afterthemed",
+      "version": 1,
+      "name": "Happy Blue",
+      "author": "itomotion",
+      "roles": {
+        "background": "#F4F4F4",
+        "panel": "#E7E7E7",
+        "raised": "#EEEBD7",
+        "text": "#006798",
+        "primary": "#28A7D6",
+        "secondary": "#29467F",
+        "danger": "#CD0001"
+      },
+      "mapping": {
+        "textCutoff": 0.6,
+        "exactAccents": false,
+        "foregroundAlphaFloor": 0
+      }
+    },
+    {
+      "format": "afterthemed",
+      "version": 1,
+      "name": "Helicopter Panel Screen",
+      "author": "m3wyz",
+      "roles": {
+        "background": "#080820",
+        "panel": "#000000",
+        "raised": "#000000",
+        "text": "#00FF41",
+        "primary": "#002DFC",
+        "secondary": "#DB2F71",
+        "danger": "#E22400"
+      },
+      "mapping": {
+        "textCutoff": 0.2,
+        "exactAccents": false,
+        "foregroundAlphaFloor": 0
+      }
     }
   ]
 }
