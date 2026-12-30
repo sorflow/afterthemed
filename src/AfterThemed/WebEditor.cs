@@ -202,7 +202,7 @@ public partial class Form1
                 case "inventory": Inventory(); break;
                 case "selectInstall": break;
                 case "chooseInstall":
-                    if (AfterEffectsCatalog.Discover().Any(item =>
+                    if (RefreshInstalls().Any(item =>
                             string.Equals(item.DllPath, value, StringComparison.OrdinalIgnoreCase)))
                         ApplySelectedInstallation(value);
                     else

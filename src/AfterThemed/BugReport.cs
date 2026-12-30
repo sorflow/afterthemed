@@ -161,6 +161,12 @@ internal static class BugReportBuilder
                 text.AppendLine($"{install.DisplayName} · dvaui {install.Version} · " +
                                 $"companion {(install.HasNativeCompanion ? "yes" : "no")} · " +
                                 $"via {install.DiscoverySource}");
+            // Separates "nothing is installed" from "it is open, but detection cannot use its folder".
+            foreach (var path in RunningAfterEffects.ExecutablePaths())
+                text.AppendLine(path is null
+                    ? "running After Effects: location unavailable"
+                    : $"running After Effects: {path} · dvaui.dll beside it: " +
+                      (File.Exists(Path.Combine(Path.GetDirectoryName(path)!, "dvaui.dll")) ? "yes" : "no"));
         }
         catch (Exception exception)
         {

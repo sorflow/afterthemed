@@ -120,7 +120,9 @@ public partial class Form1 : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         BuildUi();
         sessionSaveTimer.Tick += (_, _) => { sessionSaveTimer.Stop(); SaveSession(); };
-        Try(LoadDefaults);
+        // Another window can hold the operation lock for as long as one of its messages stays open.
+        // Skipping startup then would leave this window without a target for its whole lifetime.
+        Try(() => LoadDefaults(), whenBusy: () => LoadDefaults(otherWindowBusy: true));
     }
 
     protected override async void OnShown(EventArgs e)
@@ -749,7 +751,11 @@ public partial class Form1 : Form
         return link;
     }
 
-    private void LoadDefaults()
+    /// <param name="otherWindowBusy">
+    /// Another window is applying changes, so only read: preserving the original waits until this
+    /// window generates or installs, which does it under the operation lock.
+    /// </param>
+    private void LoadDefaults(bool otherWindowBusy = false)
     {
         Directory.CreateDirectory(DataRoot);
         Directory.CreateDirectory(Originals);
@@ -758,7 +764,7 @@ public partial class Form1 : Form
         Directory.CreateDirectory(Reports);
         Directory.CreateDirectory(PanelBackups);
 
-        if (!OriginalLibraryLayout.OtherAppIsOpen())
+        if (!otherWindowBusy && !OriginalLibraryLayout.OtherAppIsOpen())
         {
             try
             {
@@ -774,8 +780,7 @@ public partial class Form1 : Form
         else Log("Close other AfterThemed windows and reopen to organize older original folders safely.");
 
         var savedTarget = File.Exists(LastTargetFile) ? File.ReadAllText(LastTargetFile).Trim() : string.Empty;
-        var installations = AfterEffectsCatalog.Discover();
-        knownInstalls = installations;
+        var installations = RefreshInstalls(savedTarget);
         Log(installations.Count == 0
             ? "No After Effects installation was detected on this PC."
             : $"Detected {installations.Count} After Effects installation(s): " +
@@ -783,7 +788,12 @@ public partial class Form1 : Form
 
         var selectedTarget = ChooseStartupTarget(installations, savedTarget);
         target.Text = selectedTarget;
-        if (File.Exists(selectedTarget))
+        if (otherWindowBusy && File.Exists(selectedTarget))
+        {
+            source.Text = string.Empty;
+            Log("Another AfterThemed window is applying changes · The Adobe original will be checked when you generate or install.");
+        }
+        else if (File.Exists(selectedTarget))
         {
             try
             {
@@ -835,9 +845,26 @@ public partial class Form1 : Form
         return remembered.Length > 0 ? remembered : installations.FirstOrDefault()?.DllPath ?? string.Empty;
     }
 
+    private IReadOnlyList<AfterEffectsInstall> RefreshInstalls(string? alsoKnown = null) =>
+        knownInstalls = AfterEffectsCatalog.Discover(
+            knownInstalls.Select(install => install.DllPath).Append(alsoKnown ?? string.Empty));
+
+    /// <summary>
+    /// Takes the open After Effects as the target when none is selected. After Effects may have been
+    /// started after AfterThemed, and its process can be the only trace of an unusual location.
+    /// </summary>
+    private void TargetRunningInstall()
+    {
+        if (target.Text.Trim().Length > 0 || AfterEffectsCatalog.Running() is not { } running) return;
+        target.Text = running.DllPath;
+        RefreshInstalls(running.DllPath);
+        SaveLastTarget(running.DllPath);
+        Log($"Found the open After Effects · {running.DisplayName} · {running.DllPath}");
+    }
+
     private string? ShowInstallPicker(string? preferredDllPath)
     {
-        using var picker = new AfterEffectsPickerForm(AfterEffectsCatalog.Discover(), preferredDllPath);
+        using var picker = new AfterEffectsPickerForm(RefreshInstalls(), preferredDllPath);
         return picker.ShowDialog(IsHandleCreated ? this : null) == DialogResult.OK
             ? picker.SelectedDllPath
             : null;
@@ -854,7 +881,7 @@ public partial class Form1 : Form
     private void ApplySelectedInstallation(string chosen)
     {
         target.Text = chosen;
-        knownInstalls = AfterEffectsCatalog.Discover();
+        RefreshInstalls(chosen);
         Try(() =>
         {
             var original = EnsureOriginalSnapshot();
@@ -972,10 +999,11 @@ public partial class Form1 : Form
     private async void GenerateAndInstall(IReadOnlyList<string>? onlyTargets = null)
     {
         if (WebInstallBusy) return;
+        if (onlyTargets is null) TargetRunningInstall();
         var primary = target.Text.Trim();
         var targets = onlyTargets?.ToList() ?? [primary];
         if (onlyTargets is null && installAll)
-            targets.AddRange(AfterEffectsCatalog.Discover().Select(item => item.DllPath)
+            targets.AddRange(RefreshInstalls().Select(item => item.DllPath)
                 .Where(path => !string.Equals(Path.GetFullPath(path), Path.GetFullPath(primary), StringComparison.OrdinalIgnoreCase)));
         SetWebInstallStatus("preparing", "Preparing theme files…", "original");
         await Task.Delay(50);
@@ -1206,6 +1234,7 @@ public partial class Form1 : Form
 
     private void Restore()
     {
+        TargetRunningInstall();
         Try(() =>
         {
             if (Process.GetProcessesByName("AfterFX").Length > 0) throw new InvalidOperationException("Close After Effects before restoring.");
@@ -1707,18 +1736,28 @@ public partial class Form1 : Form
         };
         picker.ShowNear(this, anchor);
     }
-    private void Try(Action action, bool reportOnFailure = false, Action<Exception>? onFailure = null)
+    internal static string OperationMutexName(string dataRoot) => "AfterThemed.Operation." +
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(dataRoot.ToUpperInvariant())))[..16];
+
+    internal string ActivityLog => log.Text;
+
+    private void Try(Action action, bool reportOnFailure = false, Action<Exception>? onFailure = null,
+        Action? whenBusy = null)
     {
         // All GUI instances share the same variants and panel configuration. Serialize complete
         // operations, including the elevated helper, so one instance cannot replace another's input.
-        using var operationMutex = new Mutex(false, "AfterThemed.Operation." +
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes(DataRoot.ToUpperInvariant())))[..16]);
+        using var operationMutex = new Mutex(false, OperationMutexName(DataRoot));
         var acquired = false;
         try
         {
             try { acquired = operationMutex.WaitOne(0); }
             catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired && whenBusy is not null)
+            {
+                whenBusy();
+                return;
+            }
             if (!acquired) throw new InvalidOperationException("Another AfterThemed window is applying changes. Wait for it to finish.");
             action();
         }

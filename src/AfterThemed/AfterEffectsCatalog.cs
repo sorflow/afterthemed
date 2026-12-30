@@ -32,14 +32,33 @@ internal static class AfterEffectsCatalog
 {
     private const string DvauiFileName = "dvaui.dll";
     private const string CompanionFileName = "AfterFXLib.dll";
+    private const string HostFileName = "AfterFX.exe";
     private const string SupportFiles = "Support Files";
     private const string InstallPattern = "Adobe After Effects*";
 
-    internal static IReadOnlyList<AfterEffectsInstall> Discover()
+    internal const string RunningSource = "Running After Effects";
+
+    /// <param name="rememberedDllPaths">
+    /// Targets already known to AfterThemed. An installation that only its running process reveals
+    /// has to stay available after After Effects closes, because installing requires closing it.
+    /// </param>
+    internal static IReadOnlyList<AfterEffectsInstall> Discover(IEnumerable<string>? rememberedDllPaths = null)
+    {
+        var remembered = (rememberedDllPaths ?? [])
+            .Select(path => (Location: Path.GetDirectoryName(path) ?? string.Empty, Source: "Last used"));
+        return FromLocations(CandidateLocations().Concat(remembered));
+    }
+
+    /// <summary>
+    /// The installation the user has open right now, if it can be identified.
+    /// </summary>
+    internal static AfterEffectsInstall? Running() => FromLocations(RunningLocations()).FirstOrDefault();
+
+    internal static IReadOnlyList<AfterEffectsInstall> FromLocations(IEnumerable<(string Location, string Source)> locations)
     {
         var found = new Dictionary<string, AfterEffectsInstall>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (root, source) in CandidateInstallRoots())
-            TryAdd(found, root, source);
+        foreach (var (location, source) in locations)
+            TryAdd(found, location, source);
 
         return InReleaseOrder(found.Values);
     }
@@ -67,9 +86,7 @@ internal static class AfterEffectsCatalog
         {
             var fullPath = Path.GetFullPath(dllPath.Trim());
             if (!File.Exists(fullPath)) return null;
-            var supportFiles = Path.GetDirectoryName(fullPath);
-            var installRoot = supportFiles is null ? null : Path.GetDirectoryName(supportFiles);
-            return Build(fullPath, installRoot ?? supportFiles ?? fullPath, discoverySource);
+            return Build(fullPath, discoverySource);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -77,17 +94,24 @@ internal static class AfterEffectsCatalog
         }
     }
 
-    private static void TryAdd(Dictionary<string, AfterEffectsInstall> found, string installRoot, string source)
+    private static void TryAdd(Dictionary<string, AfterEffectsInstall> found, string location, string source)
     {
+        if (string.IsNullOrWhiteSpace(location)) return;
         try
         {
-            var dll = Path.Combine(installRoot, SupportFiles, DvauiFileName);
-            if (!File.Exists(dll)) return;
+            var dll = Path.Combine(location, SupportFiles, DvauiFileName);
+            if (!File.Exists(dll))
+            {
+                // The location can also be the program folder itself: a running process always
+                // reports that, and a registered path may. Other Adobe applications ship dvaui.dll
+                // too, so here the After Effects executable has to be beside it.
+                dll = Path.Combine(location, DvauiFileName);
+                if (!File.Exists(dll) || !File.Exists(Path.Combine(location, HostFileName))) return;
+            }
             var fullPath = Path.GetFullPath(dll);
-            // The first source to resolve a path wins, so the ordered scan below keeps the most
+            // The first source to resolve a file wins, so the ordered scan below keeps the most
             // descriptive origin rather than whichever source happened to run last.
-            if (found.ContainsKey(fullPath)) return;
-            found[fullPath] = Build(fullPath, Path.GetFullPath(installRoot), source);
+            found.TryAdd(RunningAfterEffects.PhysicalPath(fullPath), Build(fullPath, source));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -95,9 +119,15 @@ internal static class AfterEffectsCatalog
         }
     }
 
-    private static AfterEffectsInstall Build(string dllPath, string installRoot, string source)
+    private static AfterEffectsInstall Build(string dllPath, string source)
     {
-        var companion = Path.Combine(Path.GetDirectoryName(dllPath)!, CompanionFileName);
+        var programFolder = Path.GetDirectoryName(dllPath)!;
+        // Adobe's layout names the release one level above Support Files. Without that level, the
+        // program folder is the closest thing to a release name.
+        var installRoot = Path.GetFileName(programFolder).Equals(SupportFiles, StringComparison.OrdinalIgnoreCase)
+            ? Path.GetDirectoryName(programFolder) ?? programFolder
+            : programFolder;
+        var companion = Path.Combine(programFolder, CompanionFileName);
         var displayName = DisplayNameFor(installRoot);
         return new AfterEffectsInstall(
             dllPath,
@@ -111,7 +141,7 @@ internal static class AfterEffectsCatalog
         };
     }
 
-    private static IEnumerable<(string Root, string Source)> CandidateInstallRoots()
+    private static IEnumerable<(string Location, string Source)> CandidateLocations()
     {
         foreach (var root in AdobeParents())
             foreach (var install in InstallsUnder(root.Directory))
@@ -119,7 +149,14 @@ internal static class AfterEffectsCatalog
 
         foreach (var install in RegisteredInstallRoots())
             yield return install;
+
+        foreach (var install in RunningLocations())
+            yield return install;
     }
+
+    private static IEnumerable<(string Location, string Source)> RunningLocations() =>
+        RunningAfterEffects.ExecutablePaths()
+            .Select(path => (Path.GetDirectoryName(path) ?? string.Empty, RunningSource));
 
     /// <summary>
     /// Adobe parent directories worth enumerating. The standard Program Files locations come first,
@@ -195,8 +232,8 @@ internal static class AfterEffectsCatalog
     }
 
     /// <summary>
-    /// Installations recorded by the uninstall registry and Adobe's own keys. This is the only source
-    /// that finds an install placed outside every conventional Adobe directory.
+    /// Installations recorded by the uninstall registry and Adobe's own keys. While After Effects is
+    /// closed, this is the only source that finds an install outside every conventional directory.
     /// </summary>
     private static IEnumerable<(string Root, string Source)> RegisteredInstallRoots()
     {
