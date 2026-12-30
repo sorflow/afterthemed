@@ -125,6 +125,10 @@ internal static class Program
         Run("one theme installs into five After Effects versions as one rollback-safe set", MultiVersionFileSet, failures);
         Run("AEP downgrade to 22.x and 18.x converts layer records and falls back to 18.x", AepDowngradeOlderFormats, failures);
 
+        Run("panel text variables follow the theme's text color, not its surfaces", PanelTextVariablesStayText, failures);
+        Run("panel text stays readable on themed accent backgrounds", PanelTextIsReadableOnAccents, failures);
+        Run("panel contrast colors never enter scripts", PanelContrastLeavesScriptsAlone, failures);
+
         foreach (var failure in failures) Console.Error.WriteLine($"FAIL: {failure}");
         if (failures.Count != 0) return 1;
 
@@ -2330,6 +2334,102 @@ internal static class Program
         foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
             File.SetAttributes(file, FileAttributes.Normal);
         Directory.Delete(root, true);
+    }
+
+    /// <summary>Themes one synthetic extension with Gruvbox Dark, twice, and returns the resulting files.</summary>
+    private static Dictionary<string, string> ThemePanel(params (string Name, string Text)[] files)
+    {
+        var root = NewTempDirectory("panel-colors");
+        try
+        {
+            var extension = Path.Combine(root, "Support Files", "Extensions", "sample");
+            Directory.CreateDirectory(Path.Combine(extension, "CSXS"));
+            File.WriteAllText(Path.Combine(extension, "CSXS", "manifest.xml"),
+                "<ExtensionManifest ExtensionBundleName=\"Sample\"><Host Name=\"AEFT\" /></ExtensionManifest>");
+            foreach (var (name, text) in files) File.WriteAllText(Path.Combine(extension, name), text);
+            var target = Path.Combine(root, "Support Files", "dvaui.dll");
+            File.WriteAllBytes(target, [0x4D, 0x5A]);
+
+            var settings = ThemeSettings.GruvboxDark;
+            var configuration = new PanelThemeConfiguration
+            {
+                Background = ColorTranslator.ToHtml(settings.Background),
+                Panel = ColorTranslator.ToHtml(settings.Panel),
+                Raised = ColorTranslator.ToHtml(settings.Raised),
+                Text = ColorTranslator.ToHtml(settings.Text),
+                Primary = ColorTranslator.ToHtml(settings.Primary),
+                Secondary = ColorTranslator.ToHtml(settings.Secondary),
+                Danger = ColorTranslator.ToHtml(settings.Danger)
+            };
+            Dictionary<string, string> Apply()
+            {
+                var report = PanelThemeManager.Apply(target, Path.Combine(root, "backups"), configuration,
+                    includeGlobalRoots: false, manageCepDebugMode: false);
+                Require(report.Conflicts == 0, "theming the sample panel reported a conflict");
+                return files.ToDictionary(file => file.Name, file => File.ReadAllText(Path.Combine(extension, file.Name)));
+            }
+
+            var first = Apply();
+            var second = Apply();
+            Require(first.All(file => second[file.Key] == file.Value), "theming a panel twice changed its result");
+            PanelThemeManager.Restore(Path.Combine(root, "backups"));
+            Require(files.All(file => File.ReadAllText(Path.Combine(extension, file.Name)) == file.Text),
+                "restore did not return the original panel files");
+            return first;
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static void PanelTextVariablesStayText()
+    {
+        // Definitions and uses sit in different files, as they often do in real extensions.
+        var themed = ThemePanel(
+            ("a.css", ":root{--text-color:#ccc;--main-color:#ddd;--accent-text-color:#fff;--bg-color:#222;--text-bg-color:#222}"),
+            ("b.css", ".tab{color:var(--main-color)} .list{background:var(--bg-color)}"));
+        foreach (var name in new[] { "text", "main", "accent-text" })
+            Require(themed["a.css"].Contains($"--{name}-color:#EBDBB2", StringComparison.Ordinal),
+                $"--{name}-color was not given the theme's text color: {themed["a.css"]}");
+        foreach (var name in new[] { "bg", "text-bg" })
+            Require(themed["a.css"].Contains($"--{name}-color:#1D2021", StringComparison.Ordinal),
+                $"--{name}-color was not given a surface color: {themed["a.css"]}");
+    }
+
+    private static void PanelTextIsReadableOnAccents()
+    {
+        var css = ThemePanel(("main.css",
+            ".apply{color:#fff;background:#2b8cff}\n.panel{background:#222}\n.forced{background:#2b8cff !important}\n" +
+            ".clear{background:transparent}\n.same{color:#ffe066;background:#2b8cff}\n.overlay{background:rgba(255,255,255,.1)}"))["main.css"];
+        string Rule(string name) => css.Split('\n').Single(line => line.StartsWith($".{name}{{", StringComparison.Ordinal));
+
+        // The theme's cream text on its yellow accent is only 1.24:1.
+        Require(Rule("apply").Contains("color:var(--afterthemed-fg, #EBDBB2)", StringComparison.Ordinal) &&
+                Rule("apply").Contains("--afterthemed-fg:#000000", StringComparison.Ordinal),
+            $"button text does not follow its accent background: {Rule("apply")}");
+        Require(Rule("panel").Contains("--afterthemed-fg:#EBDBB2", StringComparison.Ordinal),
+            $"text on a dark panel lost the theme's text color: {Rule("panel")}");
+        Require(Rule("forced").Contains("--afterthemed-fg:#000000 !important", StringComparison.Ordinal),
+            $"an !important background does not carry its text color: {Rule("forced")}");
+        Require(Rule("clear").Contains("--afterthemed-fg:inherit", StringComparison.Ordinal),
+            $"a transparent background does not use the surface behind it: {Rule("clear")}");
+        Require(Rule("same").EndsWith("color:var(--afterthemed-fg)}", StringComparison.Ordinal),
+            $"accent text matches its accent background: {Rule("same")}");
+        Require(!Rule("overlay").Contains("--afterthemed-fg", StringComparison.Ordinal),
+            $"a translucent overlay was treated as a solid surface: {Rule("overlay")}");
+    }
+
+    private static void PanelContrastLeavesScriptsAlone()
+    {
+        const string script = "<script>var button={color:'#fff',background:'#2b8cff'};</script>";
+        var html = ThemePanel(("index.html",
+            $"<html><head><style>.a{{color:#fff;background:#2b8cff}}</style>{script}</head>" +
+            "<body><p style=\"color:#fff;background:#2b8cff\">x</p></body></html>"))["index.html"];
+        Require(html.Contains("var button={color:'#EBDBB2',background:'#FABD2F'};", StringComparison.Ordinal),
+            "a script color object was given CSS-only syntax");
+        Require(html.Split("--afterthemed-fg:#000000").Length == 3,
+            "the style block and the style attribute were not both given a readable text color");
     }
 
     private static string NewTempDirectory(string name)

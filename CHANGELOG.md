@@ -2,6 +2,12 @@
 
 All notable changes to AfterThemed are recorded here. Dates use `YYYY-MM-DD`.
 
+## Unreleased
+
+### Extension panels
+
+- Fix unreadable text in themed extension panels ([#4](https://github.com/sorflow/afterthemed/issues/4)). Text colors stored in CSS variables no longer turn into background colors, and labels on accent-colored buttons switch to black or white when the theme's text color is too close to the accent. Install your theme again to update panels that are already themed.
+
 ## 2.1.0 - 2026-10-09
 
 ### Interface
