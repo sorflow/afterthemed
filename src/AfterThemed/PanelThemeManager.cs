@@ -92,6 +92,34 @@ internal static class PanelThemeManager
         @"(?<prefix>\b(?<attribute>bgcolor|color)\s*=\s*(?<quote>['""]?))(?<color>\#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})|rgba?\([^)]*\)|black|white|gray|grey)(?<suffix>\k<quote>)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
+    private static readonly Regex CustomPropertyPattern = new(
+        @"(?<![\w-])(?<name>--[\w-]+)\s*:\s*(?<value>[^;{}]+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex VariableReferencePattern = new(
+        @"^var\(\s*(?<name>--[\w-]+)\s*(?:,\s*(?<fallback>.+))?\)$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+    private static readonly Regex RuleBodyPattern = new(@"\{(?<body>[^{}]*)\}",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex BlockDeclarationPattern = new(
+        @"(?<![\w-])(?<property>background(?:-color|-image)?|color)\s*:\s*(?<value>[^;{}]+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    // Scripts come first so that CSS-only syntax is never written into JavaScript.
+    private static readonly Regex HtmlStylePattern = new(
+        @"<script\b.*?</script\s*>|(?<open><style\b[^>]*>)(?<css>.*?)(?=</style\s*>)|(?<open>(?<=\s)style\s*=\s*"")(?<inline>[^""{}]*)|(?<open>(?<=\s)style\s*=\s*')(?<inline>[^'{}]*)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+    private static readonly Regex SurfaceNamePattern = new(
+        @"background|(?<![a-z])bg(?![a-z])|surface|panel|raised|elevation",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ForegroundNamePattern = new(
+        @"text|font|foreground|(?<![a-z])fg(?![a-z])|label|icon|caret|(?<![a-z])on-",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
     internal static void SaveConfiguration(string path, ThemeSettings settings, string themeName, string? fontFamily)
     {
         var configuration = new PanelThemeConfiguration
@@ -233,12 +261,14 @@ internal static class PanelThemeManager
         foreach (var extension in discovery.CepExtensions)
         {
             if (extension.IsSigned && !signedExtensionsReady) continue;
+            var variables = PanelVariables.Create(
+                extension.ThemeFiles.Select(path => ReadOriginalText(path, manifest)), settings);
             foreach (var path in extension.ThemeFiles)
             {
                 if (!processedPaths.Add(Path.GetFullPath(path))) continue;
                 try
                 {
-                    ApplyFile(path, extension.Name, backupRoot, manifest, settings, configuration, report);
+                    ApplyFile(path, extension.Name, backupRoot, manifest, settings, variables, configuration, report);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
@@ -407,7 +437,8 @@ internal static class PanelThemeManager
     }
 
     private static void ApplyFile(string path, string extensionName, string backupRoot, PanelBackupManifest manifest,
-        ThemeSettings settings, PanelThemeConfiguration configuration, PanelOperationReport report)
+        ThemeSettings settings, PanelVariables variables, PanelThemeConfiguration configuration,
+        PanelOperationReport report)
     {
         var info = new FileInfo(path);
         if (!info.Exists) throw new FileNotFoundException("The detected panel theme file no longer exists.", path);
@@ -456,10 +487,13 @@ internal static class PanelThemeManager
 
         var decoded = DecodeText(original);
         var profile = PaletteProfile.Create(decoded.Text);
-        var transformed = RewriteDeclarations(decoded.Text, settings, profile, out var replacements);
+        var replacements = 0;
         var isHtml = Path.GetExtension(path).Equals(".html", StringComparison.OrdinalIgnoreCase) ||
                      Path.GetExtension(path).Equals(".htm", StringComparison.OrdinalIgnoreCase) ||
                      Path.GetExtension(path).Equals(".xhtml", StringComparison.OrdinalIgnoreCase);
+        var transformed = isHtml
+            ? RewriteHtml(decoded.Text, settings, profile, variables, ref replacements)
+            : RewriteStyleSheet(decoded.Text, settings, profile, variables, ref replacements);
         if (isHtml)
         {
             transformed = RewriteLegacyHtmlColors(transformed, settings, profile, ref replacements);
@@ -484,31 +518,173 @@ internal static class PanelThemeManager
         report.ColorReplacements += replacements;
     }
 
+    /// <summary>
+    /// Returns the unthemed text of a panel file, from its backup when the file is already themed.
+    /// Unreadable files return nothing here; ApplyFile reports them.
+    /// </summary>
+    private static string ReadOriginalText(string path, PanelBackupManifest manifest)
+    {
+        try
+        {
+            if (new FileInfo(path).Length > MaximumThemeFileBytes) return string.Empty;
+            var data = File.ReadAllBytes(path);
+            var entry = manifest.Files
+                .Where(item => item.TargetPath.Equals(path, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(item => item.PatchedAtUtc)
+                .FirstOrDefault();
+            if (entry is not null && File.Exists(entry.BackupPath) &&
+                Hash(data).Equals(entry.PatchedSha256, StringComparison.Ordinal))
+                data = File.ReadAllBytes(entry.BackupPath);
+            return DecodeText(data).Text;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string RewriteHtml(string text, ThemeSettings settings, PaletteProfile profile,
+        PanelVariables variables, ref int replacements)
+    {
+        var result = new StringBuilder(text.Length);
+        var position = 0;
+        foreach (Match match in HtmlStylePattern.Matches(text))
+        {
+            var css = match.Groups["css"];
+            var inline = match.Groups["inline"];
+            if (!css.Success && !inline.Success) continue;
+            var content = css.Success ? css : inline;
+            result.Append(RewriteDeclarations(text[position..content.Index], settings, profile, variables, false,
+                ref replacements));
+            result.Append(css.Success
+                ? RewriteStyleSheet(content.Value, settings, profile, variables, ref replacements)
+                : RewriteRuleBody(content.Value, settings, profile, variables, ref replacements));
+            position = content.Index + content.Length;
+        }
+        result.Append(RewriteDeclarations(text[position..], settings, profile, variables, false, ref replacements));
+        return result.ToString();
+    }
+
+    private static string RewriteStyleSheet(string text, ThemeSettings settings, PaletteProfile profile,
+        PanelVariables variables, ref int replacements)
+    {
+        var result = new StringBuilder(text.Length);
+        var position = 0;
+        foreach (Match rule in RuleBodyPattern.Matches(text))
+        {
+            var body = rule.Groups["body"];
+            result.Append(RewriteDeclarations(text[position..body.Index], settings, profile, variables, true,
+                ref replacements));
+            result.Append(RewriteRuleBody(body.Value, settings, profile, variables, ref replacements));
+            position = body.Index + body.Length;
+        }
+        result.Append(RewriteDeclarations(text[position..], settings, profile, variables, true, ref replacements));
+        return result.ToString();
+    }
+
+    /// <summary>
+    /// Rewrites one rule. A rule that paints a background also publishes the text color that is readable
+    /// on it, which text inside inherits even when another rule sets that text's color.
+    /// </summary>
+    private static string RewriteRuleBody(string body, ThemeSettings settings, PaletteProfile profile,
+        PanelVariables variables, ref int replacements)
+    {
+        var rewritten = RewriteDeclarations(body, settings, profile, variables, true, ref replacements);
+        Match? background = null;
+        Match? text = null;
+        foreach (Match declaration in BlockDeclarationPattern.Matches(rewritten))
+        {
+            if (declaration.Groups["property"].Value.Equals("color", StringComparison.OrdinalIgnoreCase))
+                text = declaration;
+            else
+                background = declaration;
+        }
+        if (background is null) return rewritten;
+
+        var value = SplitImportant(background.Groups["value"].Value, out var important);
+        string foreground, link;
+        var surfaces = new List<Color>();
+        if (value.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("transparent", StringComparison.OrdinalIgnoreCase))
+        {
+            foreground = link = "inherit";
+        }
+        else
+        {
+            surfaces = variables.ResolveColors(value, profile);
+            // A translucent overlay barely changes the surface beneath it.
+            if (surfaces.Count == 0 || surfaces.Any(color => color.A < 128)) return rewritten;
+            foreground = Css(ReadableText(surfaces, settings.Text));
+            link = surfaces.Min(color => Contrast(color, settings.Secondary)) >= 3
+                ? Css(settings.Secondary)
+                : foreground;
+        }
+
+        var addition = $"--afterthemed-fg:{foreground}{important};--afterthemed-link:{link}{important}";
+        if (text is not null && surfaces.Count > 0)
+        {
+            // Two source accents can become the same theme color, such as yellow text on a blue button.
+            var textValue = SplitImportant(text.Groups["value"].Value, out var textImportant);
+            var colors = variables.ResolveColors(textValue, profile);
+            if (!textValue.Contains("--afterthemed-fg", StringComparison.Ordinal) && colors.Count == 1 &&
+                surfaces.Min(color => Contrast(color, colors[0])) < 3)
+                addition += $";color:var(--afterthemed-fg){textImportant}";
+        }
+
+        var trimmed = rewritten.TrimEnd();
+        var separator = trimmed.EndsWith(';') ? string.Empty : ";";
+        return trimmed + separator + addition + rewritten[trimmed.Length..];
+    }
+
+    private static string SplitImportant(string value, out string important)
+    {
+        var match = Regex.Match(value, @"\s*!\s*important\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        important = match.Success ? " !important" : string.Empty;
+        return (match.Success ? value[..match.Index] : value).Trim();
+    }
+
     private static string RewriteDeclarations(string text, ThemeSettings settings, PaletteProfile profile,
-        out int replacements)
+        PanelVariables variables, bool isCss, ref int replacements)
     {
         var changed = 0;
         var result = DeclarationPattern.Replace(text, declaration =>
         {
             var property = declaration.Groups["property"].Value;
             var value = declaration.Groups["value"].Value;
-            var mapped = ReplaceColorTokens(value, property, settings, profile, ref changed);
             var valueOffset = declaration.Groups["value"].Index - declaration.Index;
+            if (isCss && IsForegroundProperty(property))
+            {
+                var source = SplitImportant(value, out var important);
+                if (variables.IsNeutralForeground(source, out var fallback))
+                {
+                    changed++;
+                    var trailing = value[value.TrimEnd().Length..];
+                    return $"{declaration.Value[..valueOffset]}var(--afterthemed-fg, {fallback}){important}{trailing}";
+                }
+            }
+            var mapped = ReplaceColorTokens(value, property, settings, profile, variables, ref changed);
             return declaration.Value[..valueOffset] + mapped;
         });
-        replacements = changed;
+        replacements += changed;
         return result;
     }
 
+    private static bool IsForegroundProperty(string property) =>
+        property.Equals("color", StringComparison.OrdinalIgnoreCase) ||
+        property.Equals("fill", StringComparison.OrdinalIgnoreCase) ||
+        property.Equals("stroke", StringComparison.OrdinalIgnoreCase);
+
     private static string ReplaceColorTokens(string value, string property, ThemeSettings settings,
-        PaletteProfile profile, ref int replacements)
+        PaletteProfile profile, PanelVariables variables, ref int replacements)
     {
         var localChanges = 0;
         var result = ColorTokenPattern.Replace(value, match =>
         {
             if (IsInsideUrl(value, match.Index) || !TryParseColor(match.Value, out var source)) return match.Value;
             if (source.A == 0) return match.Value;
-            var mapped = MapPanelColor(source, property, settings, profile);
+            var mapped = variables.IsForeground(property)
+                ? MapPanelColor(source, "color", settings, profile)
+                : MapPanelColor(source, property, settings, profile);
             localChanges++;
             return Css(mapped);
         });
@@ -548,7 +724,13 @@ internal static class PanelThemeManager
         var fontRule = string.IsNullOrWhiteSpace(fontFamily)
             ? string.Empty
             : $"\n  font-family: '{CssEscape(fontFamily)}', sans-serif !important;";
-        var onPrimary = BestText(settings.Primary, settings.Text);
+        var onPrimary = ReadableText([settings.Primary], settings.Text);
+        string ForegroundFor(Color surface)
+        {
+            var foreground = ReadableText([surface], settings.Text);
+            var link = Contrast(surface, settings.Secondary) >= 3 ? settings.Secondary : foreground;
+            return $"--afterthemed-fg: {Css(foreground)} !important; --afterthemed-link: {Css(link)} !important;";
+        }
         var block = $$"""
 {{HtmlMarkerBegin}}
 <style id="afterthemed-theme" type="text/css">
@@ -578,26 +760,30 @@ internal static class PanelThemeManager
   --colorRed: {{Css(settings.Danger)}} !important;
 }
 html, body {
+  {{ForegroundFor(settings.Background)}}
   background-color: var(--afterthemed-background) !important;
-  color: var(--afterthemed-text) !important;{{fontRule}}
+  color: var(--afterthemed-fg) !important;{{fontRule}}
 }
 #container, #root, .hostBgd, .hostBg, .bg-elevation2 {
+  {{ForegroundFor(settings.Panel)}}
   background-color: var(--afterthemed-panel) !important;
-  color: var(--afterthemed-text) !important;
+  color: var(--afterthemed-fg) !important;
 }
 #graphPanel-top, #canvas-wrapper, #graphEditor, #graphEditorSpace, .bg-elevation3 {
+  {{ForegroundFor(settings.Background)}}
   background-color: var(--afterthemed-background) !important;
 }
-.bg-elevation1 { background-color: var(--afterthemed-raised) !important; }
+.bg-elevation1 { {{ForegroundFor(settings.Raised)}} background-color: var(--afterthemed-raised) !important; }
 .text-highlight1, .text-highlight2, .text-highlight3, .text-white, .text-wht-400 {
-  color: var(--afterthemed-text) !important;
+  color: var(--afterthemed-fg) !important;
 }
 button, select, input, textarea {
+  {{ForegroundFor(settings.Raised)}}
   background-color: var(--afterthemed-raised) !important;
-  color: var(--afterthemed-text) !important;
+  color: var(--afterthemed-fg) !important;
   border-color: var(--afterthemed-primary) !important;{{fontRule}}
 }
-a, [role="link"] { color: var(--afterthemed-secondary) !important; }
+a, [role="link"] { color: var(--afterthemed-link, var(--afterthemed-secondary)) !important; }
 progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
   accent-color: var(--afterthemed-primary) !important;
 }
@@ -689,6 +875,11 @@ progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
     return null;
   }
 
+  function isTextVariable(key) {
+    return key.indexOf('--') === 0 && /text|font|foreground|label|icon/.test(key) &&
+      !/background|surface|panel|raised|elevation|border|outline/.test(key);
+  }
+
   function mapColor(token, property) {
     var source = parseColor(token);
     if (!source || source.a <= 0) return token;
@@ -701,7 +892,8 @@ progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
     var luminance = (0.2126 * source.r + 0.7152 * source.g + 0.0722 * source.b) / 255;
     var mapped;
 
-    if (/danger|error|panic|red|orange/.test(key)) mapped = palette.danger;
+    if (isTextVariable(key) && saturation < 0.22) mapped = palette.text;
+    else if (/danger|error|panic|red|orange/.test(key)) mapped = palette.danger;
     else if (/secondary|success|green/.test(key)) mapped = palette.secondary;
     else if (/primary|accent|blue|yellow/.test(key)) mapped = palette.primary;
     else if (/graph|raised|elevation1/.test(key)) mapped = palette.raised;
@@ -726,15 +918,101 @@ progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
     return String(value).replace(colorToken, function (token) { return mapColor(token, property); });
   }
 
+  function channel(value) {
+    value /= 255;
+    return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+  }
+
+  function contrast(first, second) {
+    var a = 0.2126 * channel(first.r) + 0.7152 * channel(first.g) + 0.0722 * channel(first.b);
+    var b = 0.2126 * channel(second.r) + 0.7152 * channel(second.g) + 0.0722 * channel(second.b);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+
+  function lowestContrast(surfaces, color) {
+    var parsed = parseColor(color);
+    var lowest = 21;
+    for (var index = 0; index < surfaces.length; index++) lowest = Math.min(lowest, contrast(surfaces[index], parsed));
+    return lowest;
+  }
+
+  function readableText(surfaces) {
+    if (lowestContrast(surfaces, palette.text) >= 4.5) return palette.text;
+    return lowestContrast(surfaces, '#FFFFFF') >= lowestContrast(surfaces, '#000000') ? '#FFFFFF' : '#000000';
+  }
+
+  function resolveVariables(value) {
+    var resolved = String(value || '');
+    for (var depth = 0; depth < 8 && resolved.indexOf('var(') > -1; depth++) {
+      resolved = resolved.replace(/var\(\s*(--[\w-]+)\s*(?:,([^()]*))?\)/g, function (_, name, fallback) {
+        return window.getComputedStyle(document.documentElement).getPropertyValue(name) || fallback || '';
+      });
+    }
+    return resolved.trim();
+  }
+
+  function setIfChanged(style, property, value, priority) {
+    if (style.getPropertyValue(property).trim() !== value || style.getPropertyPriority(property) !== priority)
+      style.setProperty(property, value, priority);
+  }
+
+  // Publishes the text color that is readable on this rule's background, for text inside to inherit.
+  function themeSurface(style, forceImportant) {
+    var image = style.getPropertyValue('background-image');
+    var color = style.getPropertyValue('background-color');
+    var source = /gradient/i.test(image) ? image : (color || style.getPropertyValue('background'));
+    if (!source) {
+      if (forceImportant && style.getPropertyValue('--afterthemed-fg')) {
+        style.removeProperty('--afterthemed-fg');
+        style.removeProperty('--afterthemed-link');
+      }
+      return;
+    }
+    var priority = forceImportant ? 'important'
+      : style.getPropertyPriority('background-color') || style.getPropertyPriority('background');
+    if (/^(transparent|initial|none)$/i.test(source)) {
+      if (image && !/^(none|initial)$/i.test(image)) return;
+      setIfChanged(style, '--afterthemed-fg', 'inherit', priority);
+      setIfChanged(style, '--afterthemed-link', 'inherit', priority);
+      return;
+    }
+    var tokens = resolveVariables(source).match(colorToken) || [];
+    var surfaces = [];
+    for (var index = 0; index < tokens.length; index++) {
+      var parsed = parseColor(tokens[index]);
+      if (!parsed || parsed.a < 0.5) return;
+      surfaces.push(parsed);
+    }
+    if (!surfaces.length) return;
+    var foreground = readableText(surfaces);
+    setIfChanged(style, '--afterthemed-fg', foreground, priority);
+    setIfChanged(style, '--afterthemed-link',
+      lowestContrast(surfaces, palette.secondary) >= 3 ? palette.secondary : foreground, priority);
+  }
+
+  function themeForeground(value) {
+    if (value.indexOf('--afterthemed-') > -1) return value;
+    var parsed = parseColor(resolveVariables(value));
+    if (!parsed || parsed.a < 0.8) return value;
+    var text = parseColor(palette.text);
+    return parsed.r === text.r && parsed.g === text.g && parsed.b === text.b
+      ? 'var(--afterthemed-fg, ' + value + ')'
+      : value;
+  }
+
   function themeStyle(style, forceImportant) {
     if (!style) return;
-    for (var index = 0; index < style.length; index++) {
-      var property = style[index];
-      if (!colorProperty.test(property)) continue;
+    var properties = [];
+    for (var index = 0; index < style.length; index++) properties.push(style[index]);
+    for (index = 0; index < properties.length; index++) {
+      var property = properties[index];
+      if (property.indexOf('--afterthemed-') === 0 || !colorProperty.test(property)) continue;
       var current = style.getPropertyValue(property);
-      var themed = replaceColors(current, property);
+      var themed = current.indexOf('--afterthemed-') > -1 ? current : replaceColors(current, property);
+      if (/^(color|fill|stroke)$/.test(property)) themed = themeForeground(themed);
       if (themed !== current) style.setProperty(property, themed, forceImportant ? 'important' : style.getPropertyPriority(property));
     }
+    themeSurface(style, forceImportant);
   }
 
   function themeRules(rules) {
@@ -898,15 +1176,12 @@ progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
         return settings.Primary;
     }
 
-    private static Color BestText(Color background, Color preferred)
+    /// <summary>The theme's text color, or black or white when that is hard to read on any of the surfaces.</summary>
+    private static Color ReadableText(IReadOnlyCollection<Color> surfaces, Color preferred)
     {
-        var white = Color.White;
-        var black = Color.Black;
-        var preferredContrast = Contrast(background, preferred);
-        var whiteContrast = Contrast(background, white);
-        var blackContrast = Contrast(background, black);
-        if (preferredContrast >= 4.5) return preferred;
-        return whiteContrast >= blackContrast ? white : black;
+        double Lowest(Color text) => surfaces.Min(surface => Contrast(surface, text));
+        if (Lowest(preferred) >= 4.5) return preferred;
+        return Lowest(Color.White) >= Lowest(Color.Black) ? Color.White : Color.Black;
     }
 
     private static double Contrast(Color first, Color second)
@@ -1237,6 +1512,136 @@ progress, input[type="range"], input[type="checkbox"], input[type="radio"] {
         public string PatchedSha256 { get; set; } = string.Empty;
         public DateTimeOffset PatchedAtUtc { get; set; }
         public int ColorReplacements { get; set; }
+    }
+
+    /// <summary>
+    /// The CSS variables of one extension. They are collected from all of its files because a variable is
+    /// often defined in one style sheet and used in another.
+    /// </summary>
+    private sealed class PanelVariables
+    {
+        private readonly Dictionary<string, string> _definitions = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _foregroundUses = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _surfaceUses = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Color> _aliases;
+        private readonly ThemeSettings _settings;
+
+        private PanelVariables(ThemeSettings settings)
+        {
+            _settings = settings;
+            // Mirrors the variables that the injected style block always overrides.
+            _aliases = new Dictionary<string, Color>(StringComparer.Ordinal)
+            {
+                ["--color-panel-gray"] = settings.Panel,
+                ["--color-dark-gray"] = settings.Background,
+                ["--color-mid-gray"] = settings.Text,
+                ["--color-graph-gray"] = settings.Raised,
+                ["--color-light-gray"] = settings.Text,
+                ["--color-white"] = settings.Text,
+                ["--color-blue"] = settings.Primary,
+                ["--color-yellow"] = settings.Primary,
+                ["--color-orange"] = settings.Danger,
+                ["--colorAccent"] = settings.Primary,
+                ["--colorBlue"] = settings.Primary,
+                ["--colorGreen"] = settings.Secondary,
+                ["--colorYellow"] = settings.Primary,
+                ["--colorOrange"] = settings.Danger,
+                ["--colorRed"] = settings.Danger
+            };
+        }
+
+        internal static PanelVariables Create(IEnumerable<string> texts, ThemeSettings settings)
+        {
+            var variables = new PanelVariables(settings);
+            foreach (var text in texts)
+            {
+                foreach (Match definition in CustomPropertyPattern.Matches(text))
+                    variables._definitions.TryAdd(definition.Groups["name"].Value,
+                        SplitImportant(definition.Groups["value"].Value, out _));
+                foreach (Match declaration in DeclarationPattern.Matches(text))
+                {
+                    var property = declaration.Groups["property"].Value;
+                    var uses = IsForegroundProperty(property) ? variables._foregroundUses
+                        : property.StartsWith("background", StringComparison.OrdinalIgnoreCase) ? variables._surfaceUses
+                        : null;
+                    if (uses is null) continue;
+                    foreach (Match reference in Regex.Matches(declaration.Groups["value"].Value, @"var\(\s*(--[\w-]+)"))
+                        uses.Add(reference.Groups[1].Value);
+                }
+            }
+            return variables;
+        }
+
+        /// <summary>Whether a CSS variable holds a text color, judged by its name and then by its use.</summary>
+        internal bool IsForeground(string property)
+        {
+            if (!property.StartsWith("--", StringComparison.Ordinal) ||
+                property.Contains("border", StringComparison.OrdinalIgnoreCase) ||
+                property.Contains("outline", StringComparison.OrdinalIgnoreCase) ||
+                property.Contains("shadow", StringComparison.OrdinalIgnoreCase)) return false;
+            var name = Regex.Replace(property, "(?<=[a-z0-9])(?=[A-Z])", "-");
+            if (SurfaceNamePattern.IsMatch(name) && !Regex.IsMatch(name, "(?<![a-z])on-", RegexOptions.IgnoreCase))
+                return false;
+            if (ForegroundNamePattern.IsMatch(name)) return true;
+            return _foregroundUses.Contains(property) && !_surfaceUses.Contains(property);
+        }
+
+        /// <summary>
+        /// Whether a text color is neutral, so that it can follow the surface it sits on. The fallback is
+        /// what the text uses where no themed surface surrounds it.
+        /// </summary>
+        internal bool IsNeutralForeground(string value, out string fallback)
+        {
+            fallback = Css(_settings.Text);
+            if (TryParseColor(value, out var literal)) return IsNeutral(literal);
+            var reference = VariableReferencePattern.Match(value);
+            if (!reference.Success) return false;
+            fallback = value;
+            var name = reference.Groups["name"].Value;
+            if (_aliases.TryGetValue(name, out var alias)) return alias == _settings.Text;
+            return TryResolveSource(value, 0, out var source, out _) && IsNeutral(source);
+        }
+
+        /// <summary>Reads the colors in an already themed value, following variables to their themed colors.</summary>
+        internal List<Color> ResolveColors(string value, PaletteProfile profile)
+        {
+            var colors = new List<Color>();
+            var reference = VariableReferencePattern.Match(value);
+            if (reference.Success)
+            {
+                if (_aliases.TryGetValue(reference.Groups["name"].Value, out var alias)) colors.Add(alias);
+                else if (TryResolveSource(value, 0, out var source, out var owner))
+                {
+                    // Only variables that match the declaration pattern are themed; others keep their color.
+                    var isThemed = owner is not null && DeclarationPattern.IsMatch(owner + ":#000");
+                    colors.Add(!isThemed ? source
+                        : MapPanelColor(source, IsForeground(owner!) ? "color" : owner!, _settings, profile));
+                }
+                return colors;
+            }
+            foreach (Match token in ColorTokenPattern.Matches(value))
+                if (!IsInsideUrl(value, token.Index) && TryParseColor(token.Value, out var color)) colors.Add(color);
+            return colors;
+        }
+
+        private bool TryResolveSource(string value, int depth, out Color color, out string? owner)
+        {
+            owner = null;
+            if (TryParseColor(value, out color)) return true;
+            var reference = VariableReferencePattern.Match(value);
+            if (!reference.Success || depth > 8) return false;
+            var name = reference.Groups["name"].Value;
+            if (_definitions.TryGetValue(name, out var definition) &&
+                TryResolveSource(definition, depth + 1, out color, out owner))
+            {
+                owner ??= name;
+                return true;
+            }
+            return reference.Groups["fallback"].Success &&
+                   TryResolveSource(reference.Groups["fallback"].Value.Trim(), depth + 1, out color, out owner);
+        }
+
+        private static bool IsNeutral(Color color) => color.A >= 204 && Saturation(color) < .18;
     }
 
     private sealed record PaletteProfile(bool SourceIsDark, double MinimumSurface, double MaximumSurface)
