@@ -92,7 +92,7 @@ Every native edit begins from an immutable Adobe-signed original captured on the
 
 ## What it handles
 
-- Structurally validated Windows x64 DVAUI releases in the CC 2018–2026 range, including the 14.6 `DROVER-VARS` and 26.3 `DROVER-DNA-VARS` layouts.
+- Structurally validated Windows x64 DVAUI releases in the CC 2018–2027 range, including the 14.6 `DROVER-VARS` and 26.3 `DROVER-DNA-VARS` layouts. After Effects 2027 (DVA 27) is accepted but has not yet been confirmed on a real installation.
 - Native DVAUI background, panel, raised-surface, text, primary, secondary, and danger roles, including the companion native color resources used by After Effects 2020.
 - Built-in palettes plus imports from `.theme`, `.css`, `.json`, and `.xml` files.
 - CSS hexadecimal, RGB, HSL, ARGB, and gradient color discovery.

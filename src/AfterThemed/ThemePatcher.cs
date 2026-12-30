@@ -479,8 +479,8 @@ public static class ThemePatcher
 
     private static DvauiPatchPlan ResolvePlan(byte[] data, string version, int major)
     {
-        if (major is < 11 or > 26)
-            throw new InvalidDataException($"This Adobe DVA version is outside the supported CC 2018–2026 range (detected version: {version}). No changes were made.");
+        if (major is < 11 or > 27)
+            throw new InvalidDataException($"This Adobe DVA version is outside the supported CC 2018–2027 range (detected version: {version}). No changes were made.");
 
         var pe = new DvauiPeImage(data);
         var floatTables = FindSpectrumFloatTables(data, pe);
