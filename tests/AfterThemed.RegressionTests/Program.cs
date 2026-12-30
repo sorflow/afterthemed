@@ -80,6 +80,10 @@ internal static class Program
             LegacyAndCurrentDroverResourceNamesAreRecognized, failures);
         Run("hybrid Spectrum JSON and native theme engines patch together",
             HybridSpectrumAndNativeThemeEnginesPatchTogether, failures);
+        Run("After Effects 2027 DVA builds are accepted",
+            Ae2027DvaBuildsAreAccepted, failures);
+        Run("DVA versions outside the supported range are rejected",
+            UnsupportedDvaVersionsAreRejected, failures);
         Run("legacy native color loads accept DVA register and AVX encodings",
             LegacyNativeColorLoadsAcceptDvaEncodings, failures);
         Run("After Effects 2020 companion XML maps native semantic colors",
@@ -930,6 +934,38 @@ internal static class Program
                 $"{name}: Spectrum JSON colors were not patched alongside the native color");
             Require(!json.Contains("rgb(38, 38, 38)", StringComparison.Ordinal),
                 $"{name}: original Spectrum JSON colors remain");
+        }
+    }
+
+    // Synthetic PE only: this covers the version gate, not the structure of Adobe's real 27.x dvaui.dll.
+    private static void Ae2027DvaBuildsAreAccepted()
+    {
+        foreach (var useAvx in new[] { false, true })
+        {
+            var fixture = CreateHybridDvauiFixture(useAvx);
+            var output = ThemePatcher.GenerateForTesting(fixture.Data, 27, "27.0.0", ThemeSettings.GruvboxDark);
+
+            Require(output.Length == fixture.Data.Length, "PE size changed");
+            Require(Math.Abs(BitConverter.ToSingle(output, fixture.NativeColorOffset) -
+                             ThemeSettings.GruvboxDark.Panel.R / 255f) < .000001f,
+                "the native color was not mapped to the panel role");
+            Require(!Encoding.UTF8.GetString(output, fixture.JsonOffset, fixture.JsonSize)
+                    .Contains("rgb(38, 38, 38)", StringComparison.Ordinal),
+                "original Spectrum JSON colors remain");
+        }
+    }
+
+    private static void UnsupportedDvaVersionsAreRejected()
+    {
+        var fixture = CreateHybridDvauiFixture(false);
+        foreach (var major in new[] { 0, 10, 28 })
+        {
+            var error = Capture(() => ThemePatcher.GenerateForTesting(fixture.Data, major, $"{major}.0.0",
+                ThemeSettings.GruvboxDark));
+            Require(error is InvalidDataException, $"DVA {major} was not rejected");
+            Require(error!.Message.Contains("CC 2018–2027", StringComparison.Ordinal) &&
+                    error.Message.Contains($"{major}.0.0", StringComparison.Ordinal),
+                $"DVA {major}: the error does not state the supported range and detected version");
         }
     }
 

@@ -2,6 +2,10 @@
 
 All notable changes to AfterThemed are recorded here. Dates use `YYYY-MM-DD`.
 
+## Unreleased
+
+- Accept After Effects 2027 (DVA 27). Its `dvaui.dll` goes through the same structure checks as earlier releases, and generation stops without changes if no supported theme structure is found. Not yet confirmed on a real After Effects 2027 installation. (#15, #17)
+
 ## 2.1.0 - 2026-10-09
 
 ### Interface
