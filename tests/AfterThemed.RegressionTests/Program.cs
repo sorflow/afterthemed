@@ -98,6 +98,16 @@ internal static class Program
             ReleaseOrderFollowsReleaseYearNotFileVersion, failures);
         Run("a browsed dvaui.dll is described with its release and companion",
             BrowsedDllIsDescribedWithReleaseAndCompanion, failures);
+        Run("a registered path is found with or without its Support Files folder",
+            RegisteredPathShapesAreFound, failures);
+        Run("another Adobe application's dvaui.dll is not taken for After Effects",
+            OtherAdobeApplicationsAreNotDetected, failures);
+        Run("an installation reached through a junction is listed once",
+            JunctionedInstallIsListedOnce, failures);
+        Run("a running After Effects is found in an unusual folder and remembered after it closes",
+            RunningInstallIsFoundAndRemembered, failures);
+        Run("a window opened while another is busy still detects its target",
+            BusyStartupStillLoadsTarget, failures);
         Run("a diagnostics bundle never carries an Adobe binary",
             DiagnosticsBundleNeverCarriesAnAdobeBinary, failures);
         Run("an imported light palette keeps its own light surfaces",
@@ -1375,6 +1385,137 @@ internal static class Program
         finally
         {
             DeleteTestDirectory(root);
+        }
+    }
+
+    private static string CreateFakeInstall(string programFolder)
+    {
+        Directory.CreateDirectory(programFolder);
+        File.WriteAllText(Path.Combine(programFolder, "AfterFX.exe"), "host");
+        var dll = Path.Combine(programFolder, "dvaui.dll");
+        File.WriteAllText(dll, "dvaui");
+        return dll;
+    }
+
+    private static void RegisteredPathShapesAreFound()
+    {
+        var root = NewTempDirectory("catalog-shapes");
+        try
+        {
+            var release = Path.Combine(root, "Adobe After Effects 2024");
+            var supportFiles = Path.Combine(release, "Support Files");
+            var dll = CreateFakeInstall(supportFiles);
+            foreach (var location in new[] { release, supportFiles, supportFiles + "\\" })
+            {
+                var installs = AfterEffectsCatalog.FromLocations([(location, "Registry")]);
+                Require(installs.Count == 1 && installs[0].DllPath == dll, $"not found from {location}");
+                Require(installs[0].DisplayName == "After Effects 2024", $"wrong release name: {installs[0].DisplayName}");
+            }
+            Require(AfterEffectsCatalog.FromLocations([(release, "Registry"), (supportFiles, "Registry")]).Count == 1,
+                "one installation was listed twice");
+        }
+        finally { DeleteTestDirectory(root); }
+    }
+
+    private static void OtherAdobeApplicationsAreNotDetected()
+    {
+        var root = NewTempDirectory("catalog-other-app");
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "dvaui.dll"), "dvaui");
+            File.WriteAllText(Path.Combine(root, "Adobe Premiere Pro.exe"), "host");
+            Require(AfterEffectsCatalog.FromLocations([(root, "Registry")]).Count == 0,
+                "a dvaui.dll without AfterFX.exe was detected");
+        }
+        finally { DeleteTestDirectory(root); }
+    }
+
+    private static void JunctionedInstallIsListedOnce()
+    {
+        var root = NewTempDirectory("catalog-junction");
+        var junction = Path.Combine(root, "Adobe After Effects 2024");
+        try
+        {
+            var moved = Path.Combine(root, "moved");
+            CreateFakeInstall(Path.Combine(moved, "Support Files"));
+            var start = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{moved}\"")
+                { UseShellExecute = false, CreateNoWindow = true };
+            using (var link = Process.Start(start)!) link.WaitForExit();
+            Require(Directory.Exists(junction), "the test junction was not created");
+
+            var installs = AfterEffectsCatalog.FromLocations(
+                [(junction, "Program Files"), (Path.Combine(moved, "Support Files"), "Running")]);
+            Require(installs.Count == 1, $"expected one installation, got {installs.Count}");
+            Require(installs[0].DisplayName == "After Effects 2024", "the first source did not keep its name");
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+            DeleteTestDirectory(root);
+        }
+    }
+
+    /// <summary>Issues #11 and #12: a running AfterFX blocked the install, yet no installation was detected.</summary>
+    private static void RunningInstallIsFoundAndRemembered()
+    {
+        var root = NewTempDirectory("catalog-running");
+        try
+        {
+            var folder = Path.Combine(root, "Odd place");
+            var dll = CreateFakeInstall(folder);
+            var host = Path.Combine(folder, "AfterFX.exe");
+            File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), host, overwrite: true);
+
+            bool Lists(IReadOnlyList<AfterEffectsInstall> installs) =>
+                installs.Any(install => install.DllPath.Equals(dll, StringComparison.OrdinalIgnoreCase));
+            Require(!Lists(AfterEffectsCatalog.Discover()), "the closed installation was already detectable");
+
+            using var process = Process.Start(new ProcessStartInfo(host, "/k")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true })!;
+            try
+            {
+                Require(Lists(AfterEffectsCatalog.Discover()), "the running installation was not detected");
+                Require(AfterEffectsCatalog.Running()?.DllPath.Equals(dll, StringComparison.OrdinalIgnoreCase) == true,
+                    "the running installation was not identified");
+            }
+            finally
+            {
+                process.Kill();
+                process.WaitForExit();
+            }
+            Require(Lists(AfterEffectsCatalog.Discover([dll])), "the installation was forgotten after After Effects closed");
+        }
+        finally { DeleteTestDirectory(root); }
+    }
+
+    /// <summary>Issue #14: the operation lock was held elsewhere, so startup never reached detection.</summary>
+    private static void BusyStartupStillLoadsTarget()
+    {
+        var dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AfterThemed");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var owner = new Thread(() =>
+        {
+            using var mutex = new Mutex(false, Form1.OperationMutexName(dataRoot));
+            mutex.WaitOne();
+            held.Set();
+            release.Wait();
+            mutex.ReleaseMutex();
+        });
+        owner.Start();
+        try
+        {
+            held.Wait();
+            using var form = new Form1(suppressStartupPrompts: true);
+            Require(form.ActivityLog.Contains("Ready ·", StringComparison.Ordinal),
+                $"startup did not finish: {form.ActivityLog}");
+            Require(!form.ActivityLog.Contains("ERROR ·", StringComparison.Ordinal),
+                $"startup reported an error: {form.ActivityLog}");
+        }
+        finally
+        {
+            release.Set();
+            owner.Join();
         }
     }
 

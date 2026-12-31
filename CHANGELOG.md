@@ -2,6 +2,15 @@
 
 All notable changes to AfterThemed are recorded here. Dates use `YYYY-MM-DD`.
 
+## Unreleased
+
+### Fixed
+
+- Find After Effects from its running program when it is installed in a folder AfterThemed does not search. The installation stays selected after you close After Effects.
+- Accept registered install paths that already end in `Support Files`.
+- Detect After Effects when AfterThemed opens while another AfterThemed window is busy. Startup was skipped before, which left the new window with no installation selected.
+- Bug reports state where a running After Effects is located, so a missed installation can be diagnosed.
+
 ## 2.1.0 - 2026-10-09
 
 ### Interface
