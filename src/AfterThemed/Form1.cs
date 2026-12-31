@@ -1591,7 +1591,10 @@ public partial class Form1 : Form
 
     private void RefreshPanelDiscovery()
     {
-        Try(() =>
+        // The scan only reads, so it also runs while another window holds the operation lock.
+        Try(Scan, whenBusy: Scan);
+
+        void Scan()
         {
             var discovery = PanelThemeManager.Discover(target.Text.Trim());
             var debugMode = CepDeveloperModeManager.Inspect(target.Text.Trim());
@@ -1621,7 +1624,7 @@ public partial class Form1 : Form
             }
             panelDetails.Text = string.Join("\r\n", lines);
             Log($"Panel scan · {discovery.CepExtensions.Count} CEP extensions / {discovery.ThemeFileCount} HTML+CSS files / {discovery.ScriptUiPanels.Count} ScriptUI panels.");
-        });
+        }
     }
 
     private void ApplyPanelsOnly()

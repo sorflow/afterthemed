@@ -1509,6 +1509,8 @@ internal static class Program
             using var form = new Form1(suppressStartupPrompts: true);
             Require(form.ActivityLog.Contains("Ready ·", StringComparison.Ordinal),
                 $"startup did not finish: {form.ActivityLog}");
+            Require(!form.ActivityLog.Contains("ERROR ·", StringComparison.Ordinal),
+                $"startup reported an error: {form.ActivityLog}");
         }
         finally
         {
